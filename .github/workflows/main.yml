@@ -29,5 +29,6 @@ jobs:
 
       - name: Run main.py
         env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
         run: python main.py
