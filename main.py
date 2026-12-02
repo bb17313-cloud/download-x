@@ -5,9 +5,16 @@ import logging
 from pathlib import Path
 
 import yt_dlp
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatAction
-from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+    filters,
+)
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -21,38 +28,65 @@ X_URL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+MAX_BYTES = 50 * 1024 * 1024  # حد الرفع المباشر في بوتات تيليغرام (50MB)
+
 
 def extract_x_url(text: str) -> str | None:
     match = X_URL_PATTERN.search(text or "")
     return match.group(0) if match else None
 
 
-def download_video(url: str, output_dir: Path) -> Path:
-    """ينزّل أفضل صيغة MP4 متوافقة مع تيليغرام ويعيد مسار الملف."""
+def download_media(url: str, output_dir: Path, mode: str) -> Path:
+    """ينزّل فيديو MP4 أو صوت MP3 ويعيد مسار الملف."""
     out_template = str(output_dir / "%(id)s.%(ext)s")
-    ydl_opts = {
-        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-        "outtmpl": out_template,
-        "merge_output_format": "mp4",
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-    }
+
+    if mode == "audio":
+        ydl_opts = {
+            "format": "bestaudio/best",
+            "outtmpl": out_template,
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ],
+        }
+    else:
+        ydl_opts = {
+            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "outtmpl": out_template,
+            "merge_output_format": "mp4",
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+        }
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
-        downloaded_path = Path(ydl.prepare_filename(info))
-        if not downloaded_path.exists():
-            mp4_candidate = downloaded_path.with_suffix(".mp4")
-            if mp4_candidate.exists():
-                return mp4_candidate
-        return downloaded_path
+        base_path = Path(ydl.prepare_filename(info))
+        target_ext = ".mp3" if mode == "audio" else ".mp4"
+
+        if base_path.exists() and (mode != "audio" or base_path.suffix == ".mp3"):
+            return base_path
+
+        converted = base_path.with_suffix(target_ext)
+        if converted.exists():
+            return converted
+
+        files = [p for p in output_dir.iterdir() if p.is_file()]
+        if not files:
+            raise FileNotFoundError("لم يتم العثور على ملف بعد التنزيل.")
+        return max(files, key=lambda p: p.stat().st_mtime)
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(
-            "أهلاً بك! أرسل لي رابط منشور يحتوي على فيديو من منصة X وسأحاول تنزيله وإرساله لك."
+            "أهلاً بك! أرسل رابط منشور من منصة X وسأعطيك خيار تنزيل الفيديو أو الصوت."
         )
 
 
@@ -65,47 +99,100 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_text("يرجى إرسال رابط منشور صحيح من منصة X أو Twitter.")
         return
 
-    status_msg = await update.message.reply_text("جاري استخراج وتنزيل الفيديو، انتظر قليلاً...")
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action=ChatAction.UPLOAD_VIDEO)
+    user_id = update.effective_user.id
+    context.user_data[f"url_{user_id}"] = url
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🎬 تنزيل فيديو", callback_data=f"dl:video:{user_id}"),
+                InlineKeyboardButton("🎵 تنزيل صوت", callback_data=f"dl:audio:{user_id}"),
+            ]
+        ]
+    )
+
+    await update.message.reply_text(
+        "اختر ما تريد تنزيله من هذا المنشور:",
+        reply_markup=keyboard,
+    )
+
+
+async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+
+    await query.answer()
+    parts = query.data.split(":")
+    if len(parts) != 3 or parts[0] != "dl":
+        return
+
+    _, mode, owner_id = parts
+    url = context.user_data.get(f"url_{owner_id}")
+    if not url:
+        await query.edit_message_text("انتهت صلاحية هذا الطلب، أرسل رابط المنشور من جديد.")
+        return
+
+    label = "الصوت" if mode == "audio" else "الفيديو"
+    await query.edit_message_text(f"جاري تنزيل {label}، يرجى الانتظار...")
+
+    action = ChatAction.UPLOAD_VOICE if mode == "audio" else ChatAction.UPLOAD_VIDEO
+    await context.bot.send_chat_action(chat_id=query.message.chat_id, action=action)
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            video_path = download_video(url, Path(tmp_dir))
+            file_path = download_media(url, Path(tmp_dir), mode=mode)
 
-            if not video_path.exists() or video_path.stat().st_size == 0:
-                await status_msg.edit_text("تعذّر العثور على ملف فيديو صالح في هذا الرابط.")
+            if not file_path.exists() or file_path.stat().st_size == 0:
+                await query.edit_message_text(f"تعذّر العثور على {label} صالح في هذا المنشور.")
                 return
 
-            # حد الرفع المباشر في بوتات تيليغرام غالباً 50 ميجابايت
-            max_bytes = 50 * 1024 * 1024
-            if video_path.stat().st_size > max_bytes:
-                await status_msg.edit_text("حجم الفيديو أكبر من الحد المسموح به للرفع المباشر عبر البوت (50MB).")
-                return
-
-            with video_path.open("rb") as video_file:
-                await update.message.reply_video(
-                    video=video_file,
-                    supports_streaming=True,
-                    caption="تم التنزيل بنجاح.",
+            if file_path.stat().st_size > MAX_BYTES:
+                await query.edit_message_text(
+                    f"حجم {label} أكبر من حد الرفع المباشر في تيليغرام (50MB)."
                 )
+                return
 
-            await status_msg.delete()
+            with file_path.open("rb") as media_file:
+                if mode == "audio":
+                    await query.message.reply_audio(
+                        audio=media_file,
+                        title=file_path.stem,
+                        caption="تم استخراج الصوت بنجاح.",
+                    )
+                else:
+                    await query.message.reply_video(
+                        video=media_file,
+                        supports_streaming=True,
+                        caption="تم تنزيل الفيديو بنجاح.",
+                    )
+
+            await query.delete_message()
 
     except yt_dlp.utils.DownloadError:
-        await status_msg.edit_text("تعذّر تنزيل الفيديو. قد يكون المنشور خاصاً، محذوفاً، أو مقيداً من المنصة.")
+        await query.edit_message_text(
+            f"تعذّر تنزيل {label}. قد يكون المنشور خاصاً، محذوفاً، أو بدون وسائط قابلة للتنزيل."
+        )
     except Exception as exc:
-        logger.exception("Unexpected error while downloading video: %s", exc)
-        await status_msg.edit_text("حدث خطأ غير متوقع أثناء المعالجة.")
+        logger.exception("Error processing %s: %s", mode, exc)
+        await query.edit_message_text("حدث خطأ أثناء التنزيل أو الإرسال.")
 
 
 def main() -> None:
-    token = os.environ.get("TELEGRAM BOT_TOKEN")
+    token = (
+        os.environ.get("TELEGRAM_BOT_TOKEN")
+        or os.environ.get("BOT_TOKEN")
+        or os.environ.get("TELEGRAM BOT_TOKEN")
+    )
     if not token:
-        raise RuntimeError("يرجى ضبط متغير البيئة TELEGRAM BOT_TOKEN قبل تشغيل البوت.")
+        raise RuntimeError(
+            "يرجى ضبط متغير البيئة TELEGRAM_BOT_TOKEN أو BOT_TOKEN قبل تشغيل البوت."
+        )
 
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(CallbackQueryHandler(handle_button))
 
     logger.info("Bot is running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
