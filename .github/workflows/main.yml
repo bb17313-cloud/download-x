@@ -1,14 +1,14 @@
-name: US Market Movers Bot
+name: Run Telegram Bot
 
 on:
+  workflow_dispatch:
   schedule:
-    # يعمل تلقائياً كل 5 دقائق من الإثنين إلى السبت (لتغطية جلسة ما بعد الإغلاق فجر السبت بتوقيت السعودية)
-    - cron: '*/5 * * * 1-6'
-  workflow_dispatch: # يسمح لك بتشغيل البوت يدوياً في أي وقت من تبويب Actions للتجربة
+    - cron: "0 */6 * * *"
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 360
 
     steps:
       - name: Checkout repository
@@ -17,10 +17,17 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
+          cache: "pip"
 
-      - name: Run Market Scanner
+      - name: Install ffmpeg and Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run main.py
         env:
-          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
         run: python main.py
