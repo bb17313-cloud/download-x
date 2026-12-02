@@ -99,9 +99,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 def main() -> None:
-    token = os.environ.get("BOT_TOKEN")
+    token = os.environ.get("TELEGRAM BOT_TOKEN")
     if not token:
-        raise RuntimeError("يرجى ضبط متغير البيئة BOT_TOKEN قبل تشغيل البوت.")
+        raise RuntimeError("يرجى ضبط متغير البيئة TELEGRAM BOT_TOKEN قبل تشغيل البوت.")
 
     app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start_command))
