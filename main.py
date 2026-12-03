@@ -103,7 +103,7 @@ def download_media(url: str, output_dir: Path, mode: str) -> Path:
 
     ydl_opts["extractor_args"] = {
         "youtube": {
-            "player_client": ["android", "web"],
+            "player_client": ["ios", "web", "mweb"],
         }
     }
 
@@ -222,9 +222,12 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
             await query.delete_message()
 
-    except yt_dlp.utils.DownloadError:
+    except yt_dlp.utils.DownloadError as exc:
+        err_text = str(exc).strip()
+        logger.error("yt-dlp DownloadError for %s: %s", url, err_text)
+        short_err = err_text.splitlines()[-1][:200] if err_text else "سبب غير معروف"
         await query.edit_message_text(
-            f"تعذّر تنزيل {label}. قد يكون المحتوى خاصاً، محذوفاً، أو مقيداً من المنصة."
+            f"تعذّر تنزيل {label}.\nالسبب: {short_err}"
         )
     except Exception as exc:
         logger.exception("Error processing %s: %s", mode, exc)
