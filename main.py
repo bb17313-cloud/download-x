@@ -10,6 +10,7 @@ from pathlib import Path
 import yt_dlp
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputFile
 from telegram.constants import ChatAction
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -18,6 +19,7 @@ from telegram.ext import (
     ContextTypes,
     filters,
 )
+from telegram.request import HTTPXRequest
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -232,6 +234,12 @@ def build_merge_script_files(total_parts: int) -> tuple[BytesIO, BytesIO]:
     return bat_buf, sh_buf
 
 
+def format_short_error(exc: Exception) -> str:
+    msg = str(exc).strip().splitlines()[-1] if str(exc).strip() else "تفاصيل غير متوفرة"
+    msg = msg.replace("`", "'")
+    return f"{type(exc).__name__}: {msg[:220]}"
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(
@@ -396,9 +404,18 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await query.edit_message_text(
             f"تعذّر تنزيل {label}.\nالسبب: {short_err}"
         )
-    except Exception as exc:
+    except (FileNotFoundError, subprocess.CalledProcessError, TelegramError, Exception) as exc:
         logger.exception("Error processing %s: %s", mode, exc)
-        await query.edit_message_text("حدث خطأ أثناء التنزيل أو الإرسال.")
+        err_detail = format_short_error(exc)
+        try:
+            await query.edit_message_text(
+                f"حدث خطأ أثناء التنزيل أو الإرسال.\n`{err_detail}`",
+                parse_mode="Markdown",
+            )
+        except Exception:
+            await query.message.reply_text(
+                f"حدث خطأ أثناء التنزيل أو الإرسال.\n{err_detail}"
+            )
 
 
 def main() -> None:
@@ -412,7 +429,14 @@ def main() -> None:
             "يرجى ضبط متغير البيئة TELEGRAM_BOT_TOKEN أو BOT_TOKEN قبل تشغيل البوت."
         )
 
-    app = Application.builder().token(token).build()
+    request = HTTPXRequest(
+        connect_timeout=30.0,
+        read_timeout=180.0,
+        write_timeout=180.0,
+        pool_timeout=30.0,
+    )
+
+    app = Application.builder().token(token).request(request).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(CallbackQueryHandler(handle_button))
