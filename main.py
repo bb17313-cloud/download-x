@@ -37,6 +37,14 @@ def extract_media_url(text: str) -> str | None:
     return match.group(0) if match else None
 
 
+def get_cookies_file() -> str | None:
+    """يعيد مسار ملف الكوكيز إذا كان موجوداً ومضبوطاً في البيئة."""
+    cookie_path = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
+    if cookie_path and Path(cookie_path).is_file():
+        return cookie_path
+    return None
+
+
 def shrink_video_to_limit(input_path: Path, output_path: Path) -> Path:
     """يضغط الفيديو عبر ffmpeg لتقليل حجمه إذا تجاوز حد 50MB."""
     cmd = [
@@ -92,6 +100,16 @@ def download_media(url: str, output_dir: Path, mode: str) -> Path:
             "quiet": True,
             "no_warnings": True,
         }
+
+    ydl_opts["extractor_args"] = {
+        "youtube": {
+            "player_client": ["android", "web"],
+        }
+    }
+
+    cookie_file = get_cookies_file()
+    if cookie_file:
+        ydl_opts["cookiefile"] = cookie_file
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
