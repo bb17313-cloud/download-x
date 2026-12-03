@@ -37,6 +37,9 @@ MAX_BYTES = 50 * 1024 * 1024          # حد الرفع المباشر في بو
 TARGET_CHUNK_BYTES = 40 * 1024 * 1024  # حجم مستهدف آمن لكل جزء (40MB)
 MAX_CHUNKS = 15                      # حد أقصى لعدد الأجزاء
 
+# غيّر إلى True إذا أردت حفظ الأجزاء مباشرة في تطبيق "الملفات" على الآيفون بأسماء part_001.mp4
+SEND_PARTS_AS_FILES = True
+
 
 def extract_media_url(text: str) -> str | None:
     match = MEDIA_URL_PATTERN.search(text or "")
@@ -96,7 +99,6 @@ def split_video_into_parts(video_path: Path, parts_dir: Path) -> list[Path]:
     segment_seconds = max(15, int(TARGET_CHUNK_BYTES / max(bytes_per_sec, 1.0)))
     output_pattern = str(parts_dir / "raw_part_%03d.mp4")
 
-    # 1) محاولة التقطيع السريع بدون إعادة ترميز
     copy_cmd = [
         "ffmpeg",
         "-y",
@@ -120,7 +122,6 @@ def split_video_into_parts(video_path: Path, parts_dir: Path) -> list[Path]:
     except RuntimeError:
         raw_parts = []
 
-    # 2) إذا فشل النسخ المباشر أو لم ينتج أجزاء، استخدم التقطيع مع الترميز
     if not raw_parts:
         for old_p in parts_dir.glob("raw_part_*"):
             old_p.unlink(missing_ok=True)
@@ -289,6 +290,20 @@ def build_merge_script_files(total_parts: int) -> tuple[BytesIO, BytesIO]:
     return bat_buf, sh_buf
 
 
+def build_iphone_merge_guide(total_parts: int) -> str:
+    """خطوات عملية مباشرة على الآيفون دون كمبيوتر."""
+    part_names = "، ".join(f"`part_{i:03d}.mp4`" for i in range(1, total_parts + 1))
+    return (
+        f"📱 **دمج ({total_parts}) أجزاء مباشرة على الآيفون بدون كمبيوتر:**\n\n"
+        f"1️⃣ احفظ الأجزاء ({part_names}) في مجلد واحد داخل تطبيق **الملفات (Files)** على الآيفون.\n"
+        f"2️⃣ افتح تطبيق **اختصارات (Shortcuts)** وأنشئ اختصاراً بسيطاً:\n"
+        f"   • **الحصول على ملفات (Get File)** من المجلد واختر الأجزاء بالترتيب.\n"
+        f"   • **دمج مقاطع الفيديو (Combine Videos)**.\n"
+        f"   • **حفظ الفيديو (Save to Photo Album)** أو **حفظ الملف (Save File)**.\n\n"
+        f"💡 *ملاحظة:* في iOS لا يمكن تشغيل ملفات `.bat` أو `.sh` مباشرة، لذلك حفظ الملفات في تطبيق **الملفات** واستخدام **اختصارات (Shortcuts)** هو الطريقة المباشرة على الآيفون."
+    )
+
+
 def format_short_error(exc: Exception) -> str:
     msg = str(exc).strip().splitlines()[-1] if str(exc).strip() else "تفاصيل غير متوفرة"
     msg = msg.replace("`", "'")
@@ -337,6 +352,23 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await query.answer()
     parts = query.data.split(":")
 
+    # دمج مباشر على الآيفون (إرشادات Shortcuts + حفظ الملفات)
+    if len(parts) == 2 and parts[0] == "merge_iphone":
+        owner_id = parts[1]
+        total_parts = context.user_data.get(f"parts_{owner_id}")
+        if not total_parts:
+            await query.message.reply_text(
+                "انتهت صلاحية بيانات الأجزاء، أعد إرسال الرابط وتنزيله من جديد."
+            )
+            return
+
+        await query.message.reply_text(
+            build_iphone_merge_guide(int(total_parts)),
+            parse_mode="Markdown",
+        )
+        return
+
+    # إرسال ملفات السكربت الجاهزة للكمبيوتر (ويندوز / ماك / لينكس)
     if len(parts) == 2 and parts[0] == "merge_files":
         owner_id = parts[1]
         total_parts = context.user_data.get(f"parts_{owner_id}")
@@ -425,31 +457,40 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     raise FileNotFoundError(f"الجزء المفقود: {chunk_path}")
                 await context.bot.send_chat_action(
                     chat_id=query.message.chat_id,
-                    action=ChatAction.UPLOAD_VIDEO,
+                    action=ChatAction.UPLOAD_DOCUMENT if SEND_PARTS_AS_FILES else ChatAction.UPLOAD_VIDEO,
                 )
                 with chunk_path.open("rb") as part_file:
-                    await query.message.reply_video(
-                        video=part_file,
-                        supports_streaming=True,
-                        caption=f"الجزء {idx} من {total_parts} ({chunk_path.name})",
-                    )
+                    if SEND_PARTS_AS_FILES:
+                        await query.message.reply_document(
+                            document=InputFile(part_file, filename=chunk_path.name),
+                            caption=f"الجزء {idx} من {total_parts} ({chunk_path.name})",
+                        )
+                    else:
+                        await query.message.reply_video(
+                            video=part_file,
+                            supports_streaming=True,
+                            caption=f"الجزء {idx} من {total_parts} ({chunk_path.name})",
+                        )
 
             merge_keyboard = InlineKeyboardMarkup(
                 [
                     [
                         InlineKeyboardButton(
-                            "⚡ تحميل سكربت الدمج التلقائي",
+                            "📱 دمج على الآيفون",
+                            callback_data=f"merge_iphone:{owner_id}",
+                        ),
+                        InlineKeyboardButton(
+                            "💻 سكربت للكمبيوتر",
                             callback_data=f"merge_files:{owner_id}",
-                        )
+                        ),
                     ]
                 ]
             )
 
             await query.message.reply_text(
                 f"تم إرسال جميع الأجزاء ({total_parts} أجزاء).\n"
-                f"احفظ الأجزاء باسم `part_001.mp4` ... `part_{total_parts:03d}.mp4` في مجلد واحد، ثم اضغط الزر لتحميل سكربت يدمجها تلقائياً عبر `ffmpeg`:",
+                f"اختر طريقة الدمج المناسبة لجهازك:",
                 reply_markup=merge_keyboard,
-                parse_mode="Markdown",
             )
             await query.delete_message()
 
