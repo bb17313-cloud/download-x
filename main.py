@@ -1,5 +1,6 @@
 import os
 import re
+import subprocess
 import tempfile
 import logging
 from pathlib import Path
@@ -22,18 +23,45 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# مطابقة روابط منشورات X أو Twitter
-X_URL_PATTERN = re.compile(
-    r"https?://(?:www\.)?(?:x\.com|twitter\.com)/[A-Za-z0-9_]+/status/\d+\S*",
+# مطابقة روابط منشورات X/Twitter وفيديوهات YouTube
+MEDIA_URL_PATTERN = re.compile(
+    r"https?://(?:www\.|m\.)?(?:x\.com|twitter\.com/[A-Za-z0-9_]+/status/\d+|youtube\.com/(?:watch\?v=|shorts/|live/)|youtu\.be/)[^\s]+",
     re.IGNORECASE,
 )
 
 MAX_BYTES = 50 * 1024 * 1024  # حد الرفع المباشر في بوتات تيليغرام (50MB)
 
 
-def extract_x_url(text: str) -> str | None:
-    match = X_URL_PATTERN.search(text or "")
+def extract_media_url(text: str) -> str | None:
+    match = MEDIA_URL_PATTERN.search(text or "")
     return match.group(0) if match else None
+
+
+def shrink_video_to_limit(input_path: Path, output_path: Path) -> Path:
+    """يضغط الفيديو عبر ffmpeg لتقليل حجمه إذا تجاوز حد 50MB."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(input_path),
+        "-vf",
+        "scale='min(854,iw)':-2",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "30",
+        "-preset",
+        "fast",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "96k",
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return output_path
 
 
 def download_media(url: str, output_dir: Path, mode: str) -> Path:
@@ -57,7 +85,7 @@ def download_media(url: str, output_dir: Path, mode: str) -> Path:
         }
     else:
         ydl_opts = {
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[ext=mp4]/best",
             "outtmpl": out_template,
             "merge_output_format": "mp4",
             "noplaylist": True,
@@ -77,7 +105,7 @@ def download_media(url: str, output_dir: Path, mode: str) -> Path:
         if converted.exists():
             return converted
 
-        files = [p for p in output_dir.iterdir() if p.is_file()]
+        files = [p for p in output_dir.iterdir() if p.is_file() and not p.name.startswith("shrunk_")]
         if not files:
             raise FileNotFoundError("لم يتم العثور على ملف بعد التنزيل.")
         return max(files, key=lambda p: p.stat().st_mtime)
@@ -86,7 +114,7 @@ def download_media(url: str, output_dir: Path, mode: str) -> Path:
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(
-            "أهلاً بك! أرسل رابط منشور من منصة X وسأعطيك خيار تنزيل الفيديو أو الصوت."
+            "أهلاً بك! أرسل رابط منشور من X أو فيديو من YouTube وسأعطيك خيار تنزيل الفيديو أو الصوت."
         )
 
 
@@ -94,9 +122,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not update.message or not update.message.text:
         return
 
-    url = extract_x_url(update.message.text)
+    url = extract_media_url(update.message.text)
     if not url:
-        await update.message.reply_text("يرجى إرسال رابط منشور صحيح من منصة X أو Twitter.")
+        await update.message.reply_text("يرجى إرسال رابط صحيح من منصة X أو YouTube.")
         return
 
     user_id = update.effective_user.id
@@ -112,7 +140,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
     await update.message.reply_text(
-        "اختر ما تريد تنزيله من هذا المنشور:",
+        "اختر ما تريد تنزيله من هذا الرابط:",
         reply_markup=keyboard,
     )
 
@@ -130,7 +158,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     _, mode, owner_id = parts
     url = context.user_data.get(f"url_{owner_id}")
     if not url:
-        await query.edit_message_text("انتهت صلاحية هذا الطلب، أرسل رابط المنشور من جديد.")
+        await query.edit_message_text("انتهت صلاحية هذا الطلب، أرسل الرابط من جديد.")
         return
 
     label = "الصوت" if mode == "audio" else "الفيديو"
@@ -141,15 +169,22 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            file_path = download_media(url, Path(tmp_dir), mode=mode)
+            tmp_path = Path(tmp_dir)
+            file_path = download_media(url, tmp_path, mode=mode)
 
             if not file_path.exists() or file_path.stat().st_size == 0:
-                await query.edit_message_text(f"تعذّر العثور على {label} صالح في هذا المنشور.")
+                await query.edit_message_text(f"تعذّر العثور على {label} صالح في هذا الرابط.")
                 return
+
+            if mode == "video" and file_path.stat().st_size > MAX_BYTES:
+                await query.edit_message_text("حجم الفيديو أكبر من 50MB، جاري محاولة ضغطه...")
+                shrunk_path = shrink_video_to_limit(file_path, tmp_path / "shrunk_video.mp4")
+                if shrunk_path.exists() and shrunk_path.stat().st_size > 0:
+                    file_path = shrunk_path
 
             if file_path.stat().st_size > MAX_BYTES:
                 await query.edit_message_text(
-                    f"حجم {label} أكبر من حد الرفع المباشر في تيليغرام (50MB)."
+                    f"حجم {label} ما زال أكبر من حد الرفع المباشر في تيليغرام (50MB)."
                 )
                 return
 
@@ -171,7 +206,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     except yt_dlp.utils.DownloadError:
         await query.edit_message_text(
-            f"تعذّر تنزيل {label}. قد يكون المنشور خاصاً، محذوفاً، أو بدون وسائط قابلة للتنزيل."
+            f"تعذّر تنزيل {label}. قد يكون المحتوى خاصاً، محذوفاً، أو مقيداً من المنصة."
         )
     except Exception as exc:
         logger.exception("Error processing %s: %s", mode, exc)
