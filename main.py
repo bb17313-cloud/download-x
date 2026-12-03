@@ -1,7 +1,6 @@
 import os
 import re
 import json
-import math
 import subprocess
 import tempfile
 import logging
@@ -25,7 +24,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# مطابقة روابط منشورات X/Twitter وفيديوهات YouTube
 MEDIA_URL_PATTERN = re.compile(
     r"https?://(?:www\.|m\.)?(?:x\.com|twitter\.com/[A-Za-z0-9_]+/status/\d+|youtube\.com/(?:watch\?v=|shorts/|live/)|youtu\.be/)[^\s]+",
     re.IGNORECASE,
@@ -33,7 +31,7 @@ MEDIA_URL_PATTERN = re.compile(
 
 MAX_BYTES = 50 * 1024 * 1024          # حد الرفع المباشر في بوتات تيليغرام (50MB)
 TARGET_CHUNK_BYTES = 40 * 1024 * 1024  # حجم مستهدف آمن لكل جزء (40MB)
-MAX_CHUNKS = 15                      # حد أقصى لعدد الأجزاء لتجنب الإغراق أو انتهاء المهلة
+MAX_CHUNKS = 15                      # حد أقصى لعدد الأجزاء
 
 
 def extract_media_url(text: str) -> str | None:
@@ -42,7 +40,6 @@ def extract_media_url(text: str) -> str | None:
 
 
 def get_cookies_file() -> str | None:
-    """يعيد مسار ملف الكوكيز إذا كان موجوداً ومضبوطاً في البيئة."""
     cookie_path = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
     if cookie_path and Path(cookie_path).is_file():
         return cookie_path
@@ -50,7 +47,6 @@ def get_cookies_file() -> str | None:
 
 
 def get_video_duration(video_path: Path) -> float:
-    """يجلب مدة الفيديو بالثواني عبر ffprobe."""
     cmd = [
         "ffprobe",
         "-v",
@@ -68,7 +64,6 @@ def get_video_duration(video_path: Path) -> float:
 
 
 def split_video_into_parts(video_path: Path, parts_dir: Path) -> list[Path]:
-    """يقسّم الفيديو إلى أجزاء بأحجام مستهدفة أقل من 50MB عبر ffmpeg بدون إعادة ترميز."""
     parts_dir.mkdir(parents=True, exist_ok=True)
     total_size = video_path.stat().st_size
     duration = get_video_duration(video_path)
@@ -98,7 +93,6 @@ def split_video_into_parts(video_path: Path, parts_dir: Path) -> list[Path]:
 
     parts = sorted(parts_dir.glob("part_*.mp4"))
 
-    # إذا بقي أي جزء يتجاوز 50MB بسبب حدود الإطارات (Keyframes)، نضغطه قليلاً
     final_parts: list[Path] = []
     for idx, part in enumerate(parts, start=1):
         if not part.exists() or part.stat().st_size == 0:
@@ -141,7 +135,6 @@ def split_video_into_parts(video_path: Path, parts_dir: Path) -> list[Path]:
 
 
 def download_media(url: str, output_dir: Path, mode: str) -> Path:
-    """ينزّل فيديو MP4 أو صوت MP3 ويعيد مسار الملف."""
     out_template = str(output_dir / "%(id)s.%(ext)s")
 
     if mode == "audio":
@@ -201,6 +194,23 @@ def download_media(url: str, output_dir: Path, mode: str) -> Path:
         return max(files, key=lambda p: p.stat().st_mtime)
 
 
+def build_merge_instructions(total_parts: int) -> str:
+    """يبني أمر التجميع الجاهز حسب عدد الأجزاء."""
+    part_names = [f"part_{i:03d}.mp4" for i in range(1, total_parts + 1)]
+    list_lines = "\n".join(f"file '{name}'" for name in part_names)
+    files_list_str = ", ".join(part_names)
+
+    return (
+        f"🧩 **إعادة تجميع ({total_parts}) أجزاء في ملف واحد**\n"
+        f"تأكد أولاً من حفظ الملفات التالية في نفس المجلد:\n"
+        f"`{files_list_str}`\n\n"
+        f"**1) أنشئ ملف `list.txt` واكتب فيه:**\n"
+        f"```text\n{list_lines}\n```\n\n"
+        f"**2) شغّل الأمر التالي في الطرفية (Terminal / CMD):**\n"
+        f"```bash\nffmpeg -f concat -safe 0 -i list.txt -c copy merged.mp4\n```"
+    )
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(
@@ -242,6 +252,23 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     await query.answer()
     parts = query.data.split(":")
+
+    # معالجة زر إعادة التجميع بعد التنزيل
+    if len(parts) == 2 and parts[0] == "merge":
+        owner_id = parts[1]
+        total_parts = context.user_data.get(f"parts_{owner_id}")
+        if not total_parts:
+            await query.message.reply_text(
+                "انتهت صلاحية بيانات الأجزاء، أعد إرسال الرابط وتنزيله من جديد."
+            )
+            return
+
+        await query.message.reply_text(
+            build_merge_instructions(int(total_parts)),
+            parse_mode="Markdown",
+        )
+        return
+
     if len(parts) != 3 or parts[0] != "dl":
         return
 
@@ -285,7 +312,6 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 await query.delete_message()
                 return
 
-            # إذا تجاوز الملف 50MB:
             if mode == "audio":
                 await query.edit_message_text(
                     "حجم ملف الصوت أكبر من حد الرفع المباشر في تيليغرام (50MB)."
@@ -304,6 +330,8 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 return
 
             total_parts = len(chunks)
+            context.user_data[f"parts_{owner_id}"] = total_parts
+
             for idx, chunk_path in enumerate(chunks, start=1):
                 await context.bot.send_chat_action(
                     chat_id=query.message.chat_id,
@@ -316,13 +344,20 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                         caption=f"الجزء {idx} من {total_parts}",
                     )
 
+            merge_keyboard = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "🧩 إعادة تجميع الأجزاء بعد التنزيل",
+                            callback_data=f"merge:{owner_id}",
+                        )
+                    ]
+                ]
+            )
+
             await query.message.reply_text(
-                "لإعادة تجميع الأجزاء بعد حفظها في مجلد واحد عبر ffmpeg:\n"
-                "1) أنشئ ملف list.txt واكتب فيه:\n"
-                "file 'part_001.mp4'\n"
-                "file 'part_002.mp4'\n"
-                "2) شغّل الأمر:\n"
-                "ffmpeg -f concat -safe 0 -i list.txt -c copy merged.mp4"
+                f"تم إرسال جميع الأجزاء ({total_parts} أجزاء). بعد حفظها على جهازك، اضغط الزر أدناه للحصول على خطوات وأمر إعادة التجميع في ملف واحد:",
+                reply_markup=merge_keyboard,
             )
             await query.delete_message()
 
