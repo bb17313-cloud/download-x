@@ -1,17 +1,15 @@
 import os
 import re
 import json
-import shutil
 import subprocess
 import tempfile
 import logging
-from io import BytesIO
 from pathlib import Path
 
 import yt_dlp
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputFile
+from deep_translator import GoogleTranslator
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatAction
-from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -20,7 +18,6 @@ from telegram.ext import (
     ContextTypes,
     filters,
 )
-from telegram.request import HTTPXRequest
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -28,6 +25,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# مطابقة روابط منشورات X/Twitter وفيديوهات YouTube
 MEDIA_URL_PATTERN = re.compile(
     r"https?://(?:www\.|m\.)?(?:x\.com|twitter\.com/[A-Za-z0-9_]+/status/\d+|youtube\.com/(?:watch\?v=|shorts/|live/)|youtu\.be/)[^\s]+",
     re.IGNORECASE,
@@ -37,9 +35,6 @@ MAX_BYTES = 50 * 1024 * 1024          # حد الرفع المباشر في بو
 TARGET_CHUNK_BYTES = 40 * 1024 * 1024  # حجم مستهدف آمن لكل جزء (40MB)
 MAX_CHUNKS = 15                      # حد أقصى لعدد الأجزاء
 
-# غيّر إلى True إذا أردت حفظ الأجزاء مباشرة في تطبيق "الملفات" على الآيفون بأسماء part_001.mp4
-SEND_PARTS_AS_FILES = True
-
 
 def extract_media_url(text: str) -> str | None:
     match = MEDIA_URL_PATTERN.search(text or "")
@@ -47,20 +42,32 @@ def extract_media_url(text: str) -> str | None:
 
 
 def get_cookies_file() -> str | None:
+    """يعيد مسار ملف الكوكيز إذا كان موجوداً ومضبوطاً في البيئة."""
     cookie_path = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
     if cookie_path and Path(cookie_path).is_file():
         return cookie_path
     return None
 
 
-def ensure_ffmpeg_available() -> None:
-    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-        raise RuntimeError(
-            "أداة ffmpeg أو ffprobe غير مثبتة في بيئة التشغيل. ثبّت ffmpeg أولاً لتقسيم الفيديوهات الكبيرة."
-        )
+def base_ydl_options() -> dict:
+    opts: dict = {
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["ios", "web", "mweb"],
+            }
+        },
+    }
+    cookie_file = get_cookies_file()
+    if cookie_file:
+        opts["cookiefile"] = cookie_file
+    return opts
 
 
 def get_video_duration(video_path: Path) -> float:
+    """يجلب مدة الفيديو بالثواني عبر ffprobe."""
     cmd = [
         "ffprobe",
         "-v",
@@ -77,29 +84,17 @@ def get_video_duration(video_path: Path) -> float:
     return max(duration, 1.0)
 
 
-def run_segment_command(cmd: list[str]) -> None:
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()
-        last_line = err_tail[-1] if err_tail else f"exit code {proc.returncode}"
-        raise RuntimeError(f"فشل ffmpeg أثناء التقسيم: {last_line[:200]}")
-
-
 def split_video_into_parts(video_path: Path, parts_dir: Path) -> list[Path]:
-    ensure_ffmpeg_available()
+    """يقسّم الفيديو إلى أجزاء بأحجام مستهدفة أقل من 50MB عبر ffmpeg."""
     parts_dir.mkdir(parents=True, exist_ok=True)
-
-    if not video_path.exists() or video_path.stat().st_size == 0:
-        raise FileNotFoundError(f"ملف الفيديو الأصلي غير موجود: {video_path}")
-
     total_size = video_path.stat().st_size
     duration = get_video_duration(video_path)
 
     bytes_per_sec = total_size / duration
     segment_seconds = max(15, int(TARGET_CHUNK_BYTES / max(bytes_per_sec, 1.0)))
-    output_pattern = str(parts_dir / "raw_part_%03d.mp4")
 
-    copy_cmd = [
+    output_pattern = str(parts_dir / "part_%03d.mp4")
+    cmd = [
         "ffmpeg",
         "-y",
         "-i",
@@ -116,52 +111,13 @@ def split_video_into_parts(video_path: Path, parts_dir: Path) -> list[Path]:
         "1",
         output_pattern,
     ]
-    try:
-        run_segment_command(copy_cmd)
-        raw_parts = [p for p in sorted(parts_dir.glob("raw_part_*.mp4")) if p.stat().st_size > 0]
-    except RuntimeError:
-        raw_parts = []
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    if not raw_parts:
-        for old_p in parts_dir.glob("raw_part_*"):
-            old_p.unlink(missing_ok=True)
-
-        encode_cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(video_path),
-            "-vf",
-            "scale='min(1280,iw)':-2",
-            "-c:v",
-            "libx264",
-            "-crf",
-            "26",
-            "-preset",
-            "fast",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-f",
-            "segment",
-            "-segment_time",
-            str(segment_seconds),
-            "-reset_timestamps",
-            "1",
-            "-movflags",
-            "+faststart",
-            output_pattern,
-        ]
-        run_segment_command(encode_cmd)
-        raw_parts = [p for p in sorted(parts_dir.glob("raw_part_*.mp4")) if p.stat().st_size > 0]
-
-    if not raw_parts:
-        raise RuntimeError("لم ينتج أي جزء صالح بعد عملية التقسيم.")
-
+    parts = sorted(parts_dir.glob("part_*.mp4"))
     final_parts: list[Path] = []
-    for idx, part in enumerate(raw_parts, start=1):
-        target_name = parts_dir / f"part_{idx:03d}.mp4"
+    for idx, part in enumerate(parts, start=1):
+        if not part.exists() or part.stat().st_size == 0:
+            continue
         if part.stat().st_size > MAX_BYTES:
             reencoded = parts_dir / f"part_fit_{idx:03d}.mp4"
             reencode_cmd = [
@@ -185,55 +141,46 @@ def split_video_into_parts(video_path: Path, parts_dir: Path) -> list[Path]:
                 "+faststart",
                 str(reencoded),
             ]
-            run_segment_command(reencode_cmd)
-            part.unlink(missing_ok=True)
+            subprocess.run(
+                reencode_cmd,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             if reencoded.exists() and reencoded.stat().st_size <= MAX_BYTES:
-                reencoded.replace(target_name)
-                final_parts.append(target_name)
+                final_parts.append(reencoded)
         else:
-            part.replace(target_name)
-            final_parts.append(target_name)
+            final_parts.append(part)
 
     return final_parts
 
 
 def download_media(url: str, output_dir: Path, mode: str) -> Path:
+    """ينزّل فيديو MP4 أو صوت MP3 ويعيد مسار الملف."""
     out_template = str(output_dir / "%(id)s.%(ext)s")
+    ydl_opts = base_ydl_options()
+    ydl_opts["outtmpl"] = out_template
 
     if mode == "audio":
-        ydl_opts = {
-            "format": "bestaudio/best",
-            "outtmpl": out_template,
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                }
-            ],
-        }
+        ydl_opts.update(
+            {
+                "format": "bestaudio/best",
+                "postprocessors": [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "mp3",
+                        "preferredquality": "192",
+                    }
+                ],
+            }
+        )
     else:
-        ydl_opts = {
-            "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[ext=mp4]/best",
-            "outtmpl": out_template,
-            "merge_output_format": "mp4",
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-        }
-
-    ydl_opts["extractor_args"] = {
-        "youtube": {
-            "player_client": ["ios", "web", "mweb"],
-        }
-    }
-
-    cookie_file = get_cookies_file()
-    if cookie_file:
-        ydl_opts["cookiefile"] = cookie_file
+        ydl_opts.update(
+            {
+                "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[ext=mp4]/best",
+                "merge_output_format": "mp4",
+            }
+        )
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
@@ -250,70 +197,200 @@ def download_media(url: str, output_dir: Path, mode: str) -> Path:
         files = [
             p
             for p in output_dir.iterdir()
-            if p.is_file() and not p.name.startswith("part_") and not p.name.startswith("raw_part_")
+            if p.is_file() and not p.name.startswith("part_")
         ]
         if not files:
             raise FileNotFoundError("لم يتم العثور على ملف بعد التنزيل.")
         return max(files, key=lambda p: p.stat().st_mtime)
 
 
-def build_merge_script_files(total_parts: int) -> tuple[BytesIO, BytesIO]:
-    """ينشئ ملف دمج جاهز للويندوز (.bat) وملف لماك/لينكس (.sh) في الذاكرة."""
-    part_names = [f"part_{i:03d}.mp4" for i in range(1, total_parts + 1)]
-    list_lines = "\n".join(f"file '{name}'" for name in part_names)
-
-    bat_content = (
-        "@echo off\r\n"
-        "chcp 65001 >nul\r\n"
-        "(\r\n"
-        + "\r\n".join(f"echo file '{name}'" for name in part_names)
-        + "\r\n) > list.txt\r\n"
-        "ffmpeg -y -f concat -safe 0 -i list.txt -c copy merged.mp4\r\n"
-        "if exist list.txt del list.txt\r\n"
-        "echo Done! Output: merged.mp4\r\n"
-        "pause\r\n"
-    )
-    bat_buf = BytesIO(bat_content.encode("utf-8"))
-    bat_buf.name = "merge_parts.bat"
-
-    sh_content = (
-        "#!/usr/bin/env bash\n"
-        "set -e\n"
-        f"cat << 'EOF' > list.txt\n{list_lines}\nEOF\n"
-        "ffmpeg -y -f concat -safe 0 -i list.txt -c copy merged.mp4\n"
-        "rm -f list.txt\n"
-        'echo "Done! Output: merged.mp4"\n'
-    )
-    sh_buf = BytesIO(sh_content.encode("utf-8"))
-    sh_buf.name = "merge_parts.sh"
-
-    return bat_buf, sh_buf
-
-
-def build_iphone_merge_guide(total_parts: int) -> str:
-    """خطوات عملية مباشرة على الآيفون دون كمبيوتر."""
-    part_names = "، ".join(f"`part_{i:03d}.mp4`" for i in range(1, total_parts + 1))
-    return (
-        f"📱 **دمج ({total_parts}) أجزاء مباشرة على الآيفون بدون كمبيوتر:**\n\n"
-        f"1️⃣ احفظ الأجزاء ({part_names}) في مجلد واحد داخل تطبيق **الملفات (Files)** على الآيفون.\n"
-        f"2️⃣ افتح تطبيق **اختصارات (Shortcuts)** وأنشئ اختصاراً بسيطاً:\n"
-        f"   • **الحصول على ملفات (Get File)** من المجلد واختر الأجزاء بالترتيب.\n"
-        f"   • **دمج مقاطع الفيديو (Combine Videos)**.\n"
-        f"   • **حفظ الفيديو (Save to Photo Album)** أو **حفظ الملف (Save File)**.\n\n"
-        f"💡 *ملاحظة:* في iOS لا يمكن تشغيل ملفات `.bat` أو `.sh` مباشرة، لذلك حفظ الملفات في تطبيق **الملفات** واستخدام **اختصارات (Shortcuts)** هو الطريقة المباشرة على الآيفون."
+def fetch_subtitle_file(url: str, output_dir: Path) -> Path | None:
+    """يجلب ملف ترجمة (SRT/VTT/TTML) إن وُجد على الرابط."""
+    out_template = str(output_dir / "sub_%(id)s.%(ext)s")
+    ydl_opts = base_ydl_options()
+    ydl_opts.update(
+        {
+            "skip_download": True,
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+            "subtitleslangs": ["en", "en-US", "en-GB", "ar", "es", "fr", "de", "tr", "ja", "ko", "all"],
+            "subtitlesformat": "srt/vtt/best",
+            "outtmpl": out_template,
+        }
     )
 
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl.extract_info(url, download=True)
 
-def format_short_error(exc: Exception) -> str:
-    msg = str(exc).strip().splitlines()[-1] if str(exc).strip() else "تفاصيل غير متوفرة"
-    msg = msg.replace("`", "'")
-    return f"{type(exc).__name__}: {msg[:220]}"
+    candidates = [
+        p
+        for p in output_dir.iterdir()
+        if p.is_file()
+        and p.name.startswith("sub_")
+        and p.suffix.lower() in {".srt", ".vtt", ".ass", ".lrc"}
+    ]
+    if not candidates:
+        return None
+
+    # تفضيل الترجمة غير العربية أولاً لترجمتها إلى العربية، وإلا أخذ أي ملف ترجمة متاح
+    non_ar = [p for p in candidates if ".ar." not in p.name.lower()]
+    return non_ar[0] if non_ar else candidates[0]
+
+
+def convert_to_srt_and_translate_ar(sub_path: Path, srt_out_path: Path) -> Path:
+    """يحوّل ملف الترجمة إلى SRT ويترجم الأسطر النصية إلى العربية."""
+    if sub_path.suffix.lower() != ".srt":
+        converted_srt = sub_path.with_suffix(".srt")
+        cmd = ["ffmpeg", "-y", "-i", str(sub_path), str(converted_srt)]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sub_path = converted_srt
+
+    raw_text = sub_path.read_text(encoding="utf-8", errors="ignore")
+    blocks = re.split(r"\r?\n\r?\n", raw_text.strip())
+
+    # تجميع الأسطر النصية لترجمتها على دفعات وتقليل طلبات الترجمة
+    text_lines: list[str] = []
+    parsed_blocks: list[tuple[str, str, list[int]]] = []
+
+    timestamp_re = re.compile(
+        r"\d{2}:\d{2}:\d{2}[,\.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}"
+    )
+
+    for block in blocks:
+        lines = [ln.strip("\r") for ln in block.splitlines() if ln.strip("\r")]
+        if len(lines) >= 3 and timestamp_re.search(lines[1]):
+            idx_str = lines[0]
+            time_str = lines[1].replace(".", ",")
+            speech_lines = [re.sub(r"<[^>]+>", "", ln).strip() for ln in lines[2:]]
+            speech_lines = [ln for ln in speech_lines if ln]
+            indices: list[int] = []
+            for s in speech_lines:
+                indices.append(len(text_lines))
+                text_lines.append(s)
+            parsed_blocks.append((idx_str, time_str, indices))
+
+    if not text_lines:
+        raise ValueError("لم يتم العثور على نصوص ترجمة قابلة للقراءة.")
+
+    translator = GoogleTranslator(source="auto", target="ar")
+    translated_lines: list[str] = []
+    batch_size = 25
+
+    for i in range(0, len(text_lines), batch_size):
+        batch = text_lines[i : i + batch_size]
+        joined = "\n".join(batch)
+        try:
+            tr_joined = translator.translate(joined) or joined
+            tr_parts = tr_joined.splitlines()
+            if len(tr_parts) != len(batch):
+                tr_parts = [translator.translate(item) or item for item in batch]
+        except Exception:
+            tr_parts = [translator.translate(item) or item for item in batch]
+        translated_lines.extend(tr_parts)
+
+    output_chunks: list[str] = []
+    for idx_str, time_str, indices in parsed_blocks:
+        ar_lines = [
+            translated_lines[pos] if pos < len(translated_lines) else ""
+            for pos in indices
+        ]
+        ar_lines = [ln.strip() for ln in ar_lines if ln.strip()]
+        if ar_lines:
+            output_chunks.append(f"{idx_str}\n{time_str}\n" + "\n".join(ar_lines))
+
+    srt_out_path.write_text("\n\n".join(output_chunks) + "\n", encoding="utf-8")
+    return srt_out_path
+
+
+def burn_subtitles_into_video(video_path: Path, srt_path: Path, output_path: Path) -> Path:
+    """يدمج ملف الترجمة العربية مباشرة على الفيديو عبر ffmpeg."""
+    # استخدام اسم ملف بسيط في مجلد العمل المؤقت لتجنب مشاكل المسارات مع فلتر subtitles
+    safe_srt_name = "ar_subs.srt"
+    safe_srt_path = output_path.parent / safe_srt_name
+    if safe_srt_path != srt_path:
+        safe_srt_path.write_text(srt_path.read_text(encoding="utf-8"), encoding="utf-8")
+
+    vf_filter = (
+        f"subtitles={safe_srt_name}:"
+        "force_style='FontName=Arial,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,BorderStyle=3,Outline=1,Shadow=0,MarginV=24'"
+    )
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(video_path),
+        "-vf",
+        vf_filter,
+        "-c:v",
+        "libx264",
+        "-crf",
+        "25",
+        "-preset",
+        "fast",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+    subprocess.run(
+        cmd,
+        cwd=str(output_path.parent),
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return output_path
+
+
+async def send_video_with_limit(
+    update_or_query_msg,
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    video_path: Path,
+    tmp_path: Path,
+    caption: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    """يرسل الفيديو مباشرة إذا كان <= 50MB أو يجزّئه تلقائياً إذا تجاوز 50MB."""
+    size = video_path.stat().st_size
+    if size <= MAX_BYTES:
+        with video_path.open("rb") as f:
+            await update_or_query_msg.reply_video(
+                video=f,
+                supports_streaming=True,
+                caption=caption,
+                reply_markup=reply_markup,
+            )
+        return
+
+    chunks = split_video_into_parts(video_path, tmp_path / f"chunks_{video_path.stem}")
+    if not chunks or len(chunks) > MAX_CHUNKS:
+        await update_or_query_msg.reply_text(
+            "حجم الفيديو أكبر من حد 50MB وتعذّر تقسيمه ضمن الحدود المسموحة."
+        )
+        return
+
+    total_parts = len(chunks)
+    for idx, chunk_path in enumerate(chunks, start=1):
+        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO)
+        part_markup = reply_markup if idx == total_parts else None
+        with chunk_path.open("rb") as part_file:
+            await update_or_query_msg.reply_video(
+                video=part_file,
+                supports_streaming=True,
+                caption=f"{caption} — الجزء {idx} من {total_parts}",
+                reply_markup=part_markup,
+            )
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(
-            "أهلاً بك! أرسل رابط منشور من X أو فيديو من YouTube وسأعطيك خيار تنزيل الفيديو أو الصوت."
+            "أهلاً بك! أرسل رابط منشور من X أو فيديو من YouTube وسأعطيك خيار تنزيل الفيديو أو الصوت، مع إمكانية ترجمة الفيديو للعربية."
         )
 
 
@@ -351,58 +428,78 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     await query.answer()
     parts = query.data.split(":")
-
-    # دمج مباشر على الآيفون (إرشادات Shortcuts + حفظ الملفات)
-    if len(parts) == 2 and parts[0] == "merge_iphone":
-        owner_id = parts[1]
-        total_parts = context.user_data.get(f"parts_{owner_id}")
-        if not total_parts:
-            await query.message.reply_text(
-                "انتهت صلاحية بيانات الأجزاء، أعد إرسال الرابط وتنزيله من جديد."
-            )
-            return
-
-        await query.message.reply_text(
-            build_iphone_merge_guide(int(total_parts)),
-            parse_mode="Markdown",
-        )
+    if len(parts) != 3:
         return
 
-    # إرسال ملفات السكربت الجاهزة للكمبيوتر (ويندوز / ماك / لينكس)
-    if len(parts) == 2 and parts[0] == "merge_files":
-        owner_id = parts[1]
-        total_parts = context.user_data.get(f"parts_{owner_id}")
-        if not total_parts:
-            await query.message.reply_text(
-                "انتهت صلاحية بيانات الأجزاء، أعد إرسال الرابط وتنزيله من جديد."
-            )
-            return
-
-        bat_buf, sh_buf = build_merge_script_files(int(total_parts))
-        await query.message.reply_document(
-            document=InputFile(bat_buf, filename="merge_parts.bat"),
-            caption="🪟 سكربت الدمج التلقائي لويندوز (ضعه في نفس مجلد الأجزاء وشغّله بنقرة مزدوجة).",
-        )
-        await query.message.reply_document(
-            document=InputFile(sh_buf, filename="merge_parts.sh"),
-            caption="🍎🐧 سكربت الدمج التلقائي لماك/لينكس (شغّله عبر: bash merge_parts.sh).",
-        )
-        return
-
-    if len(parts) != 3 or parts[0] != "dl":
-        return
-
-    _, mode, owner_id = parts
+    action_type, mode_or_sub, owner_id = parts
     url = context.user_data.get(f"url_{owner_id}")
     if not url:
         await query.edit_message_text("انتهت صلاحية هذا الطلب، أرسل الرابط من جديد.")
         return
 
+    # حالة الضغط على زر "🌐 ترجمة للعربية" أسفل الفيديو المرسل
+    if action_type == "tr" and mode_or_sub == "ar":
+        status_msg = await query.message.reply_text(
+            "جاري البحث عن ترجمة للفيديو وترجمتها إلى العربية..."
+        )
+        await context.bot.send_chat_action(
+            chat_id=query.message.chat_id,
+            action=ChatAction.UPLOAD_VIDEO,
+        )
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                raw_sub = fetch_subtitle_file(url, tmp_path)
+                if not raw_sub:
+                    await status_msg.edit_text(
+                        "لم يتم العثور على ترجمة متاحة لهذا الفيديو، لذا تعذّرت ترجمته تلقائياً."
+                    )
+                    return
+
+                ar_srt = convert_to_srt_and_translate_ar(
+                    raw_sub, tmp_path / "arabic.srt"
+                )
+
+                with ar_srt.open("rb") as srt_file:
+                    await query.message.reply_document(
+                        document=srt_file,
+                        filename="arabic.srt",
+                        caption="ملف الترجمة العربية (SRT)",
+                    )
+
+                await status_msg.edit_text("تمت الترجمة، جاري دمج الترجمة العربية داخل الفيديو...")
+                orig_video = download_media(url, tmp_path, mode="video")
+                subtitled_video = burn_subtitles_into_video(
+                    orig_video, ar_srt, tmp_path / "subtitled_ar.mp4"
+                )
+
+                await send_video_with_limit(
+                    update_or_query_msg=query.message,
+                    context=context,
+                    chat_id=query.message.chat_id,
+                    video_path=subtitled_video,
+                    tmp_path=tmp_path,
+                    caption="تم دمج الترجمة العربية بنجاح.",
+                )
+                await status_msg.delete()
+
+        except Exception as exc:
+            logger.exception("Error translating video to Arabic: %s", exc)
+            await status_msg.edit_text(
+                "تعذّر إتمام ترجمة الفيديو أو دمجها. قد لا يملك الفيديو ترجمة قابلة للسحب أو حدث خطأ أثناء المعالجة."
+            )
+        return
+
+    if action_type != "dl":
+        return
+
+    mode = mode_or_sub
     label = "الصوت" if mode == "audio" else "الفيديو"
     await query.edit_message_text(f"جاري تنزيل {label}، يرجى الانتظار...")
 
-    action = ChatAction.UPLOAD_VOICE if mode == "audio" else ChatAction.UPLOAD_VIDEO
-    await context.bot.send_chat_action(chat_id=query.message.chat_id, action=action)
+    chat_action = ChatAction.UPLOAD_VOICE if mode == "audio" else ChatAction.UPLOAD_VIDEO
+    await context.bot.send_chat_action(chat_id=query.message.chat_id, action=chat_action)
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -413,84 +510,33 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 await query.edit_message_text(f"تعذّر العثور على {label} صالح في هذا الرابط.")
                 return
 
-            file_size = file_path.stat().st_size
-
-            if file_size <= MAX_BYTES:
+            if mode == "audio":
+                if file_path.stat().st_size > MAX_BYTES:
+                    await query.edit_message_text(
+                        "حجم ملف الصوت أكبر من حد الرفع المباشر في تيليغرام (50MB)."
+                    )
+                    return
                 with file_path.open("rb") as media_file:
-                    if mode == "audio":
-                        await query.message.reply_audio(
-                            audio=media_file,
-                            title=file_path.stem,
-                            caption="تم استخراج الصوت بنجاح.",
-                        )
-                    else:
-                        await query.message.reply_video(
-                            video=media_file,
-                            supports_streaming=True,
-                            caption="تم تنزيل الفيديو بنجاح.",
-                        )
+                    await query.message.reply_audio(
+                        audio=media_file,
+                        title=file_path.stem,
+                        caption="تم استخراج الصوت بنجاح.",
+                    )
                 await query.delete_message()
                 return
 
-            if mode == "audio":
-                await query.edit_message_text(
-                    "حجم ملف الصوت أكبر من حد الرفع المباشر في تيليغرام (50MB)."
-                )
-                return
-
-            await query.edit_message_text(
-                "حجم الفيديو أكبر من 50MB، جاري تجزئته وإرساله على أجزاء..."
-            )
-            chunks = split_video_into_parts(file_path, tmp_path / "parts")
-
-            if not chunks or len(chunks) > MAX_CHUNKS:
-                await query.edit_message_text(
-                    "الفيديو كبير جداً أو تعذّر تقسيمه ضمن الحدود المسموحة."
-                )
-                return
-
-            total_parts = len(chunks)
-            context.user_data[f"parts_{owner_id}"] = total_parts
-
-            for idx, chunk_path in enumerate(chunks, start=1):
-                if not chunk_path.exists():
-                    raise FileNotFoundError(f"الجزء المفقود: {chunk_path}")
-                await context.bot.send_chat_action(
-                    chat_id=query.message.chat_id,
-                    action=ChatAction.UPLOAD_DOCUMENT if SEND_PARTS_AS_FILES else ChatAction.UPLOAD_VIDEO,
-                )
-                with chunk_path.open("rb") as part_file:
-                    if SEND_PARTS_AS_FILES:
-                        await query.message.reply_document(
-                            document=InputFile(part_file, filename=chunk_path.name),
-                            caption=f"الجزء {idx} من {total_parts} ({chunk_path.name})",
-                        )
-                    else:
-                        await query.message.reply_video(
-                            video=part_file,
-                            supports_streaming=True,
-                            caption=f"الجزء {idx} من {total_parts} ({chunk_path.name})",
-                        )
-
-            merge_keyboard = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            "📱 دمج على الآيفون",
-                            callback_data=f"merge_iphone:{owner_id}",
-                        ),
-                        InlineKeyboardButton(
-                            "💻 سكربت للكمبيوتر",
-                            callback_data=f"merge_files:{owner_id}",
-                        ),
-                    ]
-                ]
+            translate_keyboard = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🌐 ترجمة للعربية", callback_data=f"tr:ar:{owner_id}")]]
             )
 
-            await query.message.reply_text(
-                f"تم إرسال جميع الأجزاء ({total_parts} أجزاء).\n"
-                f"اختر طريقة الدمج المناسبة لجهازك:",
-                reply_markup=merge_keyboard,
+            await send_video_with_limit(
+                update_or_query_msg=query.message,
+                context=context,
+                chat_id=query.message.chat_id,
+                video_path=file_path,
+                tmp_path=tmp_path,
+                caption="تم تنزيل الفيديو بنجاح.",
+                reply_markup=translate_keyboard,
             )
             await query.delete_message()
 
@@ -501,18 +547,9 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await query.edit_message_text(
             f"تعذّر تنزيل {label}.\nالسبب: {short_err}"
         )
-    except (FileNotFoundError, subprocess.CalledProcessError, TelegramError, RuntimeError, Exception) as exc:
+    except Exception as exc:
         logger.exception("Error processing %s: %s", mode, exc)
-        err_detail = format_short_error(exc)
-        try:
-            await query.edit_message_text(
-                f"حدث خطأ أثناء التنزيل أو الإرسال.\n`{err_detail}`",
-                parse_mode="Markdown",
-            )
-        except Exception:
-            await query.message.reply_text(
-                f"حدث خطأ أثناء التنزيل أو الإرسال.\n{err_detail}"
-            )
+        await query.edit_message_text("حدث خطأ أثناء التنزيل أو الإرسال.")
 
 
 def main() -> None:
@@ -526,14 +563,7 @@ def main() -> None:
             "يرجى ضبط متغير البيئة TELEGRAM_BOT_TOKEN أو BOT_TOKEN قبل تشغيل البوت."
         )
 
-    request = HTTPXRequest(
-        connect_timeout=30.0,
-        read_timeout=180.0,
-        write_timeout=180.0,
-        pool_timeout=30.0,
-    )
-
-    app = Application.builder().token(token).request(request).build()
+    app = Application.builder().token(token).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(CallbackQueryHandler(handle_button))
