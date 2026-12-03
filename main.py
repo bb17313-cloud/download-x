@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import shutil
 import subprocess
 import tempfile
 import logging
@@ -49,6 +50,13 @@ def get_cookies_file() -> str | None:
     return None
 
 
+def ensure_ffmpeg_available() -> None:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        raise RuntimeError(
+            "أداة ffmpeg أو ffprobe غير مثبتة في بيئة التشغيل. ثبّت ffmpeg أولاً لتقسيم الفيديوهات الكبيرة."
+        )
+
+
 def get_video_duration(video_path: Path) -> float:
     cmd = [
         "ffprobe",
@@ -66,16 +74,30 @@ def get_video_duration(video_path: Path) -> float:
     return max(duration, 1.0)
 
 
+def run_segment_command(cmd: list[str]) -> None:
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        last_line = err_tail[-1] if err_tail else f"exit code {proc.returncode}"
+        raise RuntimeError(f"فشل ffmpeg أثناء التقسيم: {last_line[:200]}")
+
+
 def split_video_into_parts(video_path: Path, parts_dir: Path) -> list[Path]:
+    ensure_ffmpeg_available()
     parts_dir.mkdir(parents=True, exist_ok=True)
+
+    if not video_path.exists() or video_path.stat().st_size == 0:
+        raise FileNotFoundError(f"ملف الفيديو الأصلي غير موجود: {video_path}")
+
     total_size = video_path.stat().st_size
     duration = get_video_duration(video_path)
 
     bytes_per_sec = total_size / duration
     segment_seconds = max(15, int(TARGET_CHUNK_BYTES / max(bytes_per_sec, 1.0)))
+    output_pattern = str(parts_dir / "raw_part_%03d.mp4")
 
-    output_pattern = str(parts_dir / "part_%03d.mp4")
-    cmd = [
+    # 1) محاولة التقطيع السريع بدون إعادة ترميز
+    copy_cmd = [
         "ffmpeg",
         "-y",
         "-i",
@@ -92,14 +114,52 @@ def split_video_into_parts(video_path: Path, parts_dir: Path) -> list[Path]:
         "1",
         output_pattern,
     ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        run_segment_command(copy_cmd)
+        raw_parts = [p for p in sorted(parts_dir.glob("raw_part_*.mp4")) if p.stat().st_size > 0]
+    except RuntimeError:
+        raw_parts = []
 
-    parts = sorted(parts_dir.glob("part_*.mp4"))
+    # 2) إذا فشل النسخ المباشر أو لم ينتج أجزاء، استخدم التقطيع مع الترميز
+    if not raw_parts:
+        for old_p in parts_dir.glob("raw_part_*"):
+            old_p.unlink(missing_ok=True)
+
+        encode_cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(video_path),
+            "-vf",
+            "scale='min(1280,iw)':-2",
+            "-c:v",
+            "libx264",
+            "-crf",
+            "26",
+            "-preset",
+            "fast",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-f",
+            "segment",
+            "-segment_time",
+            str(segment_seconds),
+            "-reset_timestamps",
+            "1",
+            "-movflags",
+            "+faststart",
+            output_pattern,
+        ]
+        run_segment_command(encode_cmd)
+        raw_parts = [p for p in sorted(parts_dir.glob("raw_part_*.mp4")) if p.stat().st_size > 0]
+
+    if not raw_parts:
+        raise RuntimeError("لم ينتج أي جزء صالح بعد عملية التقسيم.")
 
     final_parts: list[Path] = []
-    for idx, part in enumerate(parts, start=1):
-        if not part.exists() or part.stat().st_size == 0:
-            continue
+    for idx, part in enumerate(raw_parts, start=1):
         target_name = parts_dir / f"part_{idx:03d}.mp4"
         if part.stat().st_size > MAX_BYTES:
             reencoded = parts_dir / f"part_fit_{idx:03d}.mp4"
@@ -124,18 +184,13 @@ def split_video_into_parts(video_path: Path, parts_dir: Path) -> list[Path]:
                 "+faststart",
                 str(reencoded),
             ]
-            subprocess.run(
-                reencode_cmd,
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            run_segment_command(reencode_cmd)
+            part.unlink(missing_ok=True)
             if reencoded.exists() and reencoded.stat().st_size <= MAX_BYTES:
                 reencoded.replace(target_name)
                 final_parts.append(target_name)
         else:
-            if part != target_name:
-                part.replace(target_name)
+            part.replace(target_name)
             final_parts.append(target_name)
 
     return final_parts
@@ -194,7 +249,7 @@ def download_media(url: str, output_dir: Path, mode: str) -> Path:
         files = [
             p
             for p in output_dir.iterdir()
-            if p.is_file() and not p.name.startswith("part_")
+            if p.is_file() and not p.name.startswith("part_") and not p.name.startswith("raw_part_")
         ]
         if not files:
             raise FileNotFoundError("لم يتم العثور على ملف بعد التنزيل.")
@@ -282,7 +337,6 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await query.answer()
     parts = query.data.split(":")
 
-    # إرسال ملفات السكربت الجاهزة للدمج التلقائي على جهاز المستخدم
     if len(parts) == 2 and parts[0] == "merge_files":
         owner_id = parts[1]
         total_parts = context.user_data.get(f"parts_{owner_id}")
@@ -367,6 +421,8 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             context.user_data[f"parts_{owner_id}"] = total_parts
 
             for idx, chunk_path in enumerate(chunks, start=1):
+                if not chunk_path.exists():
+                    raise FileNotFoundError(f"الجزء المفقود: {chunk_path}")
                 await context.bot.send_chat_action(
                     chat_id=query.message.chat_id,
                     action=ChatAction.UPLOAD_VIDEO,
@@ -404,7 +460,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await query.edit_message_text(
             f"تعذّر تنزيل {label}.\nالسبب: {short_err}"
         )
-    except (FileNotFoundError, subprocess.CalledProcessError, TelegramError, Exception) as exc:
+    except (FileNotFoundError, subprocess.CalledProcessError, TelegramError, RuntimeError, Exception) as exc:
         logger.exception("Error processing %s: %s", mode, exc)
         err_detail = format_short_error(exc)
         try:
