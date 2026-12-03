@@ -1,23 +1,24 @@
+import asyncio
+import json
+import logging
 import os
 import re
-import json
 import subprocess
 import tempfile
-import logging
 from pathlib import Path
 
-import yt_dlp
 from deep_translator import GoogleTranslator
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
-    CommandHandler,
-    MessageHandler,
     CallbackQueryHandler,
+    CommandHandler,
     ContextTypes,
+    MessageHandler,
     filters,
 )
+import yt_dlp
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -213,7 +214,19 @@ def fetch_subtitle_file(url: str, output_dir: Path) -> Path | None:
             "skip_download": True,
             "writesubtitles": True,
             "writeautomaticsub": True,
-            "subtitleslangs": ["en", "en-US", "en-GB", "ar", "es", "fr", "de", "tr", "ja", "ko", "all"],
+            "subtitleslangs": [
+                "en",
+                "en-US",
+                "en-GB",
+                "ar",
+                "es",
+                "fr",
+                "de",
+                "tr",
+                "ja",
+                "ko",
+                "all",
+            ],
             "subtitlesformat": "srt/vtt/best",
             "outtmpl": out_template,
         }
@@ -304,46 +317,94 @@ def convert_to_srt_and_translate_ar(sub_path: Path, srt_out_path: Path) -> Path:
 
 def burn_subtitles_into_video(video_path: Path, srt_path: Path, output_path: Path) -> Path:
     """يدمج ملف الترجمة العربية مباشرة على الفيديو عبر ffmpeg."""
-    # استخدام اسم ملف بسيط في مجلد العمل المؤقت لتجنب مشاكل المسارات مع فلتر subtitles
+    video_path = Path(video_path)
+    srt_path = Path(srt_path)
+    output_path = Path(output_path)
+
+    if not video_path.exists() or video_path.stat().st_size == 0:
+        raise FileNotFoundError(f"ملف الفيديو غير موجود أو فارغ: {video_path}")
+    if not srt_path.exists() or srt_path.stat().st_size == 0:
+        raise FileNotFoundError(f"ملف الترجمة غير موجود أو فارغ: {srt_path}")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
     safe_srt_name = "ar_subs.srt"
     safe_srt_path = output_path.parent / safe_srt_name
-    if safe_srt_path != srt_path:
-        safe_srt_path.write_text(srt_path.read_text(encoding="utf-8"), encoding="utf-8")
+    created_temp_srt = False
 
-    vf_filter = (
-        f"subtitles={safe_srt_name}:"
-        "force_style='FontName=Arial,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H80000000,BorderStyle=3,Outline=1,Shadow=0,MarginV=24'"
-    )
+    try:
+        if safe_srt_path.resolve() != srt_path.resolve():
+            srt_content = srt_path.read_text(encoding="utf-8")
+            safe_srt_path.write_text(srt_content, encoding="utf-8")
+            created_temp_srt = True
 
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(video_path),
-        "-vf",
-        vf_filter,
-        "-c:v",
-        "libx264",
-        "-crf",
-        "25",
-        "-preset",
-        "fast",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        "-movflags",
-        "+faststart",
-        str(output_path),
-    ]
-    subprocess.run(
-        cmd,
-        cwd=str(output_path.parent),
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return output_path
+        # استخدام خط متوفر غالباً على Ubuntu مثل DejaVu Sans لتجنب فشل رسم الحروف العربية
+        force_style = (
+            "FontName=DejaVu Sans,"
+            "FontSize=18,"
+            "PrimaryColour=&H00FFFFFF,"
+            "OutlineColour=&H80000000,"
+            "BorderStyle=3,"
+            "Outline=1,"
+            "Shadow=0,"
+            "Alignment=2,"
+            "MarginV=24,"
+            "Encoding=1"
+        )
+        vf_filter = f"subtitles={safe_srt_name}:force_style='{force_style}'"
+
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(video_path),
+            "-vf",
+            vf_filter,
+            "-c:v",
+            "libx264",
+            "-crf",
+            "26",
+            "-preset",
+            "veryfast",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        ]
+
+        proc = subprocess.run(
+            cmd,
+            cwd=str(output_path.parent),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+        if proc.returncode != 0 or not output_path.exists() or output_path.stat().st_size == 0:
+            stderr_lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
+            err_tail = " | ".join(stderr_lines[-3:]) if stderr_lines else "فشل دمج الترجمة في ffmpeg"
+            raise RuntimeError(f"ffmpeg burn error: {err_tail[:300]}")
+
+        return output_path
+
+    finally:
+        if created_temp_srt and safe_srt_path.exists():
+            try:
+                safe_srt_path.unlink()
+            except OSError:
+                pass
+
+
+async def _safe_delete_message(msg) -> None:
+    try:
+        if msg is not None:
+            await msg.delete()
+    except Exception:
+        pass
 
 
 async def send_video_with_limit(
@@ -367,7 +428,9 @@ async def send_video_with_limit(
             )
         return
 
-    chunks = split_video_into_parts(video_path, tmp_path / f"chunks_{video_path.stem}")
+    chunks = await asyncio.to_thread(
+        split_video_into_parts, video_path, tmp_path / f"chunks_{video_path.stem}"
+    )
     if not chunks or len(chunks) > MAX_CHUNKS:
         await update_or_query_msg.reply_text(
             "حجم الفيديو أكبر من حد 50MB وتعذّر تقسيمه ضمن الحدود المسموحة."
@@ -444,22 +507,28 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         await context.bot.send_chat_action(
             chat_id=query.message.chat_id,
-            action=ChatAction.UPLOAD_VIDEO,
+            action=ChatAction.TYPING,
         )
 
         try:
             with tempfile.TemporaryDirectory() as tmp_dir:
                 tmp_path = Path(tmp_dir)
-                raw_sub = fetch_subtitle_file(url, tmp_path)
+                raw_sub = await asyncio.to_thread(fetch_subtitle_file, url, tmp_path)
                 if not raw_sub:
                     await status_msg.edit_text(
-                        "لم يتم العثور على ترجمة متاحة لهذا الفيديو، لذا تعذّرت ترجمته تلقائياً."
+                        "لم يتم العثور على ترجمة متاحة لهذا الفيديو على المنصة (قد يكون المقطع بدون ترجمة نصية أو يحتاج تفريغاً صوتياً)."
                     )
                     return
 
-                ar_srt = convert_to_srt_and_translate_ar(
-                    raw_sub, tmp_path / "arabic.srt"
+                ar_srt = await asyncio.to_thread(
+                    convert_to_srt_and_translate_ar,
+                    raw_sub,
+                    tmp_path / "arabic.srt",
                 )
+                ar_srt = Path(ar_srt)
+
+                if not ar_srt.exists() or ar_srt.stat().st_size == 0:
+                    raise RuntimeError("فشل إنشاء ملف الترجمة العربية أو الملف فارغ.")
 
                 with ar_srt.open("rb") as srt_file:
                     await query.message.reply_document(
@@ -468,27 +537,46 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                         caption="ملف الترجمة العربية (SRT)",
                     )
 
-                await status_msg.edit_text("تمت الترجمة، جاري دمج الترجمة العربية داخل الفيديو...")
-                orig_video = download_media(url, tmp_path, mode="video")
-                subtitled_video = burn_subtitles_into_video(
-                    orig_video, ar_srt, tmp_path / "subtitled_ar.mp4"
+                await status_msg.edit_text(
+                    "تمت الترجمة، جاري تنزيل الفيديو ودمج الترجمة العربية..."
+                )
+                await context.bot.send_chat_action(
+                    chat_id=query.message.chat_id,
+                    action=ChatAction.UPLOAD_VIDEO,
+                )
+
+                orig_video = await asyncio.to_thread(
+                    download_media, url, tmp_path, mode="video"
+                )
+                subtitled_video = await asyncio.to_thread(
+                    burn_subtitles_into_video,
+                    Path(orig_video),
+                    ar_srt,
+                    tmp_path / "subtitled_ar.mp4",
                 )
 
                 await send_video_with_limit(
                     update_or_query_msg=query.message,
                     context=context,
                     chat_id=query.message.chat_id,
-                    video_path=subtitled_video,
+                    video_path=Path(subtitled_video),
                     tmp_path=tmp_path,
                     caption="تم دمج الترجمة العربية بنجاح.",
                 )
-                await status_msg.delete()
+                await _safe_delete_message(status_msg)
 
         except Exception as exc:
             logger.exception("Error translating video to Arabic: %s", exc)
-            await status_msg.edit_text(
-                "تعذّر إتمام ترجمة الفيديو أو دمجها. قد لا يملك الفيديو ترجمة قابلة للسحب أو حدث خطأ أثناء المعالجة."
-            )
+            err_lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
+            err_line = err_lines[-1][:180] if err_lines else "سبب غير معروف"
+            try:
+                await status_msg.edit_text(
+                    f"تعذّر إتمام ترجمة الفيديو أو دمجها.\nالسبب: {err_line}"
+                )
+            except Exception:
+                await query.message.reply_text(
+                    f"تعذّر إتمام ترجمة الفيديو أو دمجها.\nالسبب: {err_line}"
+                )
         return
 
     if action_type != "dl":
@@ -504,7 +592,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir)
-            file_path = download_media(url, tmp_path, mode=mode)
+            file_path = await asyncio.to_thread(download_media, url, tmp_path, mode=mode)
 
             if not file_path.exists() or file_path.stat().st_size == 0:
                 await query.edit_message_text(f"تعذّر العثور على {label} صالح في هذا الرابط.")
@@ -522,7 +610,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                         title=file_path.stem,
                         caption="تم استخراج الصوت بنجاح.",
                     )
-                await query.delete_message()
+                await _safe_delete_message(query.message)
                 return
 
             translate_keyboard = InlineKeyboardMarkup(
@@ -538,7 +626,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 caption="تم تنزيل الفيديو بنجاح.",
                 reply_markup=translate_keyboard,
             )
-            await query.delete_message()
+            await _safe_delete_message(query.message)
 
     except yt_dlp.utils.DownloadError as exc:
         err_text = str(exc).strip()
