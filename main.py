@@ -8,7 +8,7 @@ import logging
 from pathlib import Path
 
 import yt_dlp
-from deep_translator import GoogleTranslator, MyMemoryTranslator
+from deep_translator import GoogleTranslator
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ChatAction
 from telegram.ext import (
@@ -249,12 +249,24 @@ def fetch_subtitle_file(url: str, output_dir: Path) -> Path | None:
     return non_ar[0] if non_ar else candidates[0]
 
 
+def _clean_subtitle_line(line: str) -> str:
+    cleaned = re.sub(r"<[^>]+>", "", line)
+    cleaned = re.sub(r"\{[^}]+\}", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 def convert_to_srt_and_translate_ar(sub_path: Path, srt_out_path: Path) -> Path:
-    """يحوّل ملف الترجمة إلى SRT ويترجم الأسطر النصية إلى العربية مع مراعاة حدود الطلبات."""
+    """يحوّل ملف الترجمة إلى SRT ويترجم الأسطر النصية إلى العربية بأعلى دقة ممكنة."""
     if sub_path.suffix.lower() != ".srt":
         converted_srt = sub_path.with_suffix(".srt")
         cmd = ["ffmpeg", "-y", "-i", str(sub_path), str(converted_srt)]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(
+            cmd,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         sub_path = converted_srt
 
     raw_text = sub_path.read_text(encoding="utf-8", errors="ignore")
@@ -262,6 +274,7 @@ def convert_to_srt_and_translate_ar(sub_path: Path, srt_out_path: Path) -> Path:
 
     text_lines: list[str] = []
     parsed_blocks: list[tuple[str, str, list[int]]] = []
+    prev_clean_line = ""
 
     timestamp_re = re.compile(
         r"\d{2}:\d{2}:\d{2}[,\.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}"
@@ -270,12 +283,22 @@ def convert_to_srt_and_translate_ar(sub_path: Path, srt_out_path: Path) -> Path:
     for block in blocks:
         lines = [ln.strip("\r") for ln in block.splitlines() if ln.strip("\r")]
         if len(lines) >= 3 and timestamp_re.search(lines[1]):
-            idx_str = lines[0]
-            time_str = lines[1].replace(".", ",")
-            speech_lines = [re.sub(r"<[^>]+>", "", ln).strip() for ln in lines[2:]]
+            idx_str = lines[0].strip()
+            time_str = lines[1].strip().replace(".", ",")
+            speech_lines = [_clean_subtitle_line(ln) for ln in lines[2:]]
             speech_lines = [ln for ln in speech_lines if ln]
-            indices: list[int] = []
+
+            deduped_lines: list[str] = []
             for s in speech_lines:
+                if s != prev_clean_line:
+                    deduped_lines.append(s)
+                    prev_clean_line = s
+
+            if not deduped_lines:
+                continue
+
+            indices: list[int] = []
+            for s in deduped_lines:
                 indices.append(len(text_lines))
                 text_lines.append(s)
             parsed_blocks.append((idx_str, time_str, indices))
@@ -284,52 +307,68 @@ def convert_to_srt_and_translate_ar(sub_path: Path, srt_out_path: Path) -> Path:
         raise ValueError("لم يتم العثور على نصوص ترجمة قابلة للقراءة.")
 
     google_tr = GoogleTranslator(source="auto", target="ar")
-    fallback_tr = MyMemoryTranslator(source="en-GB", target="ar-SA")
+    translated_lines: list[str] = [""] * len(text_lines)
 
-    translated_lines: list[str] = []
-    batch_size = 30
-    use_fallback = False
+    batch_size = 10
+    delimiter = " ||| "
 
-    for i in range(0, len(text_lines), batch_size):
-        batch = text_lines[i : i + batch_size]
-        joined = "\n".join(batch)
+    for start in range(0, len(text_lines), batch_size):
+        end = min(start + batch_size, len(text_lines))
+        batch = text_lines[start:end]
 
-        if i > 0:
-            time.sleep(2.0)
+        if start > 0:
+            time.sleep(1.5)
 
-        if not use_fallback:
+        joined = delimiter.join(batch)
+        translated_batch: list[str] | None = None
+
+        for attempt in range(2):
             try:
-                tr_joined = google_tr.translate(joined)
-                if tr_joined:
-                    tr_parts = tr_joined.splitlines()
-                    if len(tr_parts) == len(batch):
-                        translated_lines.extend(tr_parts)
-                        continue
+                tr_out = google_tr.translate(joined)
+                if tr_out:
+                    parts = [p.strip() for p in re.split(r"\s*\|\|\|\s*", tr_out)]
+                    if len(parts) == len(batch) and all(parts):
+                        translated_batch = parts
+                        break
             except Exception as exc:
-                err_str = str(exc).lower()
-                if "too many requests" in err_str or "429" in err_str:
-                    time.sleep(4.0)
-                    use_fallback = True
+                err_l = str(exc).lower()
+                if "too many requests" in err_l or "429" in err_l:
+                    time.sleep(5.0 * (attempt + 1))
                 else:
-                    logger.warning("GoogleTranslator batch warning: %s", exc)
+                    time.sleep(1.5)
 
-        for item in batch:
-            time.sleep(0.5)
-            try:
-                tr_item = fallback_tr.translate(item)
-                translated_lines.append(tr_item or item)
-            except Exception:
-                translated_lines.append(item)
+        if translated_batch is not None:
+            for offset, tr_txt in enumerate(translated_batch):
+                translated_lines[start + offset] = tr_txt
+        else:
+            for offset, single_line in enumerate(batch):
+                time.sleep(0.6)
+                tr_single = None
+                for _ in range(2):
+                    try:
+                        tr_single = google_tr.translate(single_line)
+                        if tr_single and tr_single.strip():
+                            break
+                    except Exception:
+                        time.sleep(2.0)
+                translated_lines[start + offset] = (
+                    tr_single.strip() if tr_single and tr_single.strip() else single_line
+                )
 
     output_chunks: list[str] = []
-    for idx_str, time_str, indices in parsed_blocks:
+    counter = 1
+    for _, time_str, indices in parsed_blocks:
         ar_lines = [
-            translated_lines[pos] if pos < len(translated_lines) else ""
+            translated_lines[pos].strip()
             for pos in indices
+            if pos < len(translated_lines) and translated_lines[pos].strip()
         ]
-        ar_lines = [ln.strip() for ln in ar_lines if ln.strip()]
         if ar_lines:
-            output_chunks.append(f"{idx_str}\n{time_str}\n" + "\n".join(ar_lines))
+            output_chunks.append(f"{counter}\n{time_str}\n" + "\n".join(ar_lines))
+            counter += 1
+
+    if not output_chunks:
+        raise ValueError("فشل إنتاج ترجمة عربية صالحة.")
 
     srt_out_path.write_text("\n\n".join(output_chunks) + "\n", encoding="utf-8")
     return srt_out_path
