@@ -4,10 +4,11 @@ import json
 import subprocess
 import tempfile
 import logging
+from io import BytesIO
 from pathlib import Path
 
 import yt_dlp
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, InputFile
 from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
@@ -97,6 +98,7 @@ def split_video_into_parts(video_path: Path, parts_dir: Path) -> list[Path]:
     for idx, part in enumerate(parts, start=1):
         if not part.exists() or part.stat().st_size == 0:
             continue
+        target_name = parts_dir / f"part_{idx:03d}.mp4"
         if part.stat().st_size > MAX_BYTES:
             reencoded = parts_dir / f"part_fit_{idx:03d}.mp4"
             reencode_cmd = [
@@ -127,9 +129,12 @@ def split_video_into_parts(video_path: Path, parts_dir: Path) -> list[Path]:
                 stderr=subprocess.DEVNULL,
             )
             if reencoded.exists() and reencoded.stat().st_size <= MAX_BYTES:
-                final_parts.append(reencoded)
+                reencoded.replace(target_name)
+                final_parts.append(target_name)
         else:
-            final_parts.append(part)
+            if part != target_name:
+                part.replace(target_name)
+            final_parts.append(target_name)
 
     return final_parts
 
@@ -194,21 +199,37 @@ def download_media(url: str, output_dir: Path, mode: str) -> Path:
         return max(files, key=lambda p: p.stat().st_mtime)
 
 
-def build_merge_instructions(total_parts: int) -> str:
-    """يبني أمر التجميع الجاهز حسب عدد الأجزاء."""
+def build_merge_script_files(total_parts: int) -> tuple[BytesIO, BytesIO]:
+    """ينشئ ملف دمج جاهز للويندوز (.bat) وملف لماك/لينكس (.sh) في الذاكرة."""
     part_names = [f"part_{i:03d}.mp4" for i in range(1, total_parts + 1)]
     list_lines = "\n".join(f"file '{name}'" for name in part_names)
-    files_list_str = ", ".join(part_names)
 
-    return (
-        f"🧩 **إعادة تجميع ({total_parts}) أجزاء في ملف واحد**\n"
-        f"تأكد أولاً من حفظ الملفات التالية في نفس المجلد:\n"
-        f"`{files_list_str}`\n\n"
-        f"**1) أنشئ ملف `list.txt` واكتب فيه:**\n"
-        f"```text\n{list_lines}\n```\n\n"
-        f"**2) شغّل الأمر التالي في الطرفية (Terminal / CMD):**\n"
-        f"```bash\nffmpeg -f concat -safe 0 -i list.txt -c copy merged.mp4\n```"
+    bat_content = (
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        "(\r\n"
+        + "\r\n".join(f"echo file '{name}'" for name in part_names)
+        + "\r\n) > list.txt\r\n"
+        "ffmpeg -y -f concat -safe 0 -i list.txt -c copy merged.mp4\r\n"
+        "if exist list.txt del list.txt\r\n"
+        "echo Done! Output: merged.mp4\r\n"
+        "pause\r\n"
     )
+    bat_buf = BytesIO(bat_content.encode("utf-8"))
+    bat_buf.name = "merge_parts.bat"
+
+    sh_content = (
+        "#!/usr/bin/env bash\n"
+        "set -e\n"
+        f"cat << 'EOF' > list.txt\n{list_lines}\nEOF\n"
+        "ffmpeg -y -f concat -safe 0 -i list.txt -c copy merged.mp4\n"
+        "rm -f list.txt\n"
+        'echo "Done! Output: merged.mp4"\n'
+    )
+    sh_buf = BytesIO(sh_content.encode("utf-8"))
+    sh_buf.name = "merge_parts.sh"
+
+    return bat_buf, sh_buf
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -253,8 +274,8 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await query.answer()
     parts = query.data.split(":")
 
-    # معالجة زر إعادة التجميع بعد التنزيل
-    if len(parts) == 2 and parts[0] == "merge":
+    # إرسال ملفات السكربت الجاهزة للدمج التلقائي على جهاز المستخدم
+    if len(parts) == 2 and parts[0] == "merge_files":
         owner_id = parts[1]
         total_parts = context.user_data.get(f"parts_{owner_id}")
         if not total_parts:
@@ -263,9 +284,14 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
             return
 
-        await query.message.reply_text(
-            build_merge_instructions(int(total_parts)),
-            parse_mode="Markdown",
+        bat_buf, sh_buf = build_merge_script_files(int(total_parts))
+        await query.message.reply_document(
+            document=InputFile(bat_buf, filename="merge_parts.bat"),
+            caption="🪟 سكربت الدمج التلقائي لويندوز (ضعه في نفس مجلد الأجزاء وشغّله بنقرة مزدوجة).",
+        )
+        await query.message.reply_document(
+            document=InputFile(sh_buf, filename="merge_parts.sh"),
+            caption="🍎🐧 سكربت الدمج التلقائي لماك/لينكس (شغّله عبر: bash merge_parts.sh).",
         )
         return
 
@@ -341,23 +367,25 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     await query.message.reply_video(
                         video=part_file,
                         supports_streaming=True,
-                        caption=f"الجزء {idx} من {total_parts}",
+                        caption=f"الجزء {idx} من {total_parts} ({chunk_path.name})",
                     )
 
             merge_keyboard = InlineKeyboardMarkup(
                 [
                     [
                         InlineKeyboardButton(
-                            "🧩 إعادة تجميع الأجزاء بعد التنزيل",
-                            callback_data=f"merge:{owner_id}",
+                            "⚡ تحميل سكربت الدمج التلقائي",
+                            callback_data=f"merge_files:{owner_id}",
                         )
                     ]
                 ]
             )
 
             await query.message.reply_text(
-                f"تم إرسال جميع الأجزاء ({total_parts} أجزاء). بعد حفظها على جهازك، اضغط الزر أدناه للحصول على خطوات وأمر إعادة التجميع في ملف واحد:",
+                f"تم إرسال جميع الأجزاء ({total_parts} أجزاء).\n"
+                f"احفظ الأجزاء باسم `part_001.mp4` ... `part_{total_parts:03d}.mp4` في مجلد واحد، ثم اضغط الزر لتحميل سكربت يدمجها تلقائياً عبر `ffmpeg`:",
                 reply_markup=merge_keyboard,
+                parse_mode="Markdown",
             )
             await query.delete_message()
 
