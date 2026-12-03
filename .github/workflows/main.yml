@@ -25,7 +25,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt deep-translator
           pip install -U "yt-dlp[default]"
 
       - name: Prepare cookies file if provided
