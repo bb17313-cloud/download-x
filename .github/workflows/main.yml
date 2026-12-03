@@ -20,12 +20,22 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
-      - name: Install ffmpeg and Python dependencies
+      - name: Install ffmpeg, dependencies, and latest yt-dlp
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install -U "yt-dlp[default]"
+
+      - name: Prepare cookies file if provided
+        env:
+          YTDLP_COOKIES_B64: ${{ secrets.YTDLP_COOKIES_B64 }}
+        run: |
+          if [ -n "$YTDLP_COOKIES_B64" ]; then
+            echo "$YTDLP_COOKIES_B64" | base64 -d > /tmp/cookies.txt
+            echo "YTDLP_COOKIES_FILE=/tmp/cookies.txt" >> "$GITHUB_ENV"
+          fi
 
       - name: Run main.py
         env:
